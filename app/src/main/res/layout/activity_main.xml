@@ -4,17 +4,54 @@
     android:layout_height="match_parent"
     android:fitsSystemWindows="true"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:padding="12dp">
 
-    <TextView
-        android:id="@+id/tvSpeed"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:gravity="center"
-        android:paddingBottom="12dp"
-        android:text="سرعت: 0 km/h"
-        android:textSize="24sp"
-        android:textStyle="bold" />
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingBottom="6dp">
+
+        <TextView
+            android:id="@+id/tvSpeed"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="سرعت: 0 km/h"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnPickFolder"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="انتخاب فلش / پوشه" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:id="@+id/tvVolumeInfo"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="سطح ولوم خودکار: 40%"
+            android:textSize="14sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchAutoVolume"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="ولوم سرعت " />
+    </LinearLayout>
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/recyclerView"
@@ -29,8 +66,8 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:gravity="center"
-        android:text="هیچ موزیکی یافت نشد"
-        android:textSize="18sp"
+        android:text="هیچ موزیکی یافت نشد (دکمه انتخاب فلش را بزنید)"
+        android:textSize="16sp"
         android:visibility="gone" />
 
     <LinearLayout
@@ -38,7 +75,7 @@
         android:layout_height="wrap_content"
         android:gravity="center"
         android:orientation="vertical"
-        android:paddingTop="12dp">
+        android:paddingTop="10dp">
 
         <TextView
             android:id="@+id/tvNowPlaying"
@@ -47,7 +84,7 @@
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="1"
-            android:paddingBottom="8dp"
+            android:paddingBottom="6dp"
             android:text="در حال پخش: -"
             android:textSize="16sp" />
 
@@ -60,31 +97,33 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center"
             android:orientation="horizontal">
 
             <Button
                 android:id="@+id/btnPrev"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_margin="8dp"
-                android:minWidth="88dp"
+                android:layout_margin="4dp"
+                android:layout_weight="1"
+                android:minHeight="52dp"
                 android:text="قبلی" />
 
             <Button
                 android:id="@+id/btnPlayPause"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_margin="8dp"
-                android:minWidth="88dp"
+                android:layout_margin="4dp"
+                android:layout_weight="1"
+                android:minHeight="52dp"
                 android:text="پخش" />
 
             <Button
                 android:id="@+id/btnNext"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_margin="8dp"
-                android:minWidth="88dp"
+                android:layout_margin="4dp"
+                android:layout_weight="1"
+                android:minHeight="52dp"
                 android:text="بعدی" />
         </LinearLayout>
     </LinearLayout>
