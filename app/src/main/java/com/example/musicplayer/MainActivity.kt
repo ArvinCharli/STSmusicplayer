@@ -1,206 +1,240 @@
 package com.example.musicplayer
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.util.Log
-import android.view.LayoutInflater
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.ScrollView
-import android.widget.SeekBar
-import android.widget.TextView
-import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
 
 data class Song(val id: Long, val title: String, val artist: String, val uri: Uri)
 
-class MainActivity : AppCompatActivity() {
+class MusicService : Service() {
+
+    interface ServiceListener {
+        fun onSongsUpdated(songs: List<Song>)
+        fun onPlaybackStateChanged(isPlaying: Boolean, songTitle: String, currentIndex: Int)
+        fun onProgressChanged(position: Int, duration: Int)
+        fun onSpeedChanged(speedKmh: Float, volumePercent: Int)
+        fun onStatusMessage(message: String)
+    }
+
+    inner class LocalBinder : Binder() {
+        fun getService(): MusicService = this@MusicService
+    }
+
+    private val binder = LocalBinder()
+    private var listener: ServiceListener? = null
 
     private var mediaPlayer: MediaPlayer? = null
     private val songList = mutableListOf<Song>()
     private var currentSongIndex = -1
     private var isPrepared = false
-    private var isSeeking = false
-
-    private lateinit var adapter: SongAdapter
-    private lateinit var recyclerView: RecyclerView
-    private lateinit var tvSpeed: TextView
-    private lateinit var tvNowPlaying: TextView
-    private lateinit var tvEmpty: TextView
-    private lateinit var seekBar: SeekBar
-    private lateinit var btnPlayPause: Button
 
     private var currentSpeed = 0f
+    private val speedSamples = ArrayDeque<Float>()
     private var lastVolumeTier = -1
-    private var locationListener: LocationListener? = null
+    private var currentVolumePercent = 40
+    var autoVolumeEnabled = true
+        private set
+
     private var locationManager: LocationManager? = null
+    private var locationListener: LocationListener? = null
+
+    private lateinit var audioManager: AudioManager
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
+    private var resumeOnFocusGain = false
 
     private val handler = Handler(Looper.getMainLooper())
-    private val updateSeekBarRunnable = object : Runnable {
+    private val progressRunnable = object : Runnable {
         override fun run() {
             try {
                 val mp = mediaPlayer
-                if (mp != null && isPrepared && mp.isPlaying && !isSeeking) {
-                    seekBar.max = mp.duration
-                    seekBar.progress = mp.currentPosition
+                if (mp != null && isPrepared && mp.isPlaying) {
+                    listener?.onProgressChanged(mp.currentPosition, mp.duration)
                 }
             } catch (_: Exception) {
-                // جلوگیری از کرش در صورت تغییر وضعیت ناگهانی MediaPlayer
             }
             handler.postDelayed(this, 500)
         }
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
-        setupCrashLogger()
-
-        try {
-            setContentView(R.layout.activity_main)
-            showLastCrashIfAny()
-            initViews()
-            initMediaPlayer()
-            setupListeners()
-
-            if (hasAudioPermission()) {
-                loadSongs()
-                adapter.notifyDataSetChanged()
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                pausePlayback(userInitiated = true)
             }
-            updateEmptyState()
-
-            if (hasLocationPermission()) {
-                startLocationUpdates()
-            }
-
-            requestAllPermissions()
-            handler.post(updateSeekBarRunnable)
-        } catch (e: Throwable) {
-            showFatalErrorOnScreen(e)
         }
     }
 
-    private fun initViews() {
-        recyclerView = findViewById(R.id.recyclerView)
-        tvSpeed = findViewById(R.id.tvSpeed)
-        tvNowPlaying = findViewById(R.id.tvNowPlaying)
-        tvEmpty = findViewById(R.id.tvEmpty)
-        seekBar = findViewById(R.id.seekBar)
-        btnPlayPause = findViewById(R.id.btnPlayPause)
-
-        recyclerView.layoutManager = LinearLayoutManager(this)
-        adapter = SongAdapter(songList) { _, index -> playSong(index) }
-        recyclerView.adapter = adapter
-    }
-
-    private fun initMediaPlayer() {
-        mediaPlayer = MediaPlayer().apply {
-            setOnPreparedListener { mp ->
-                isPrepared = true
-                mp.start()
-                seekBar.max = mp.duration
-                seekBar.progress = 0
-                btnPlayPause.text = "توقف"
-            }
-            setOnCompletionListener {
-                isPrepared = false
-                if (currentSongIndex < songList.size - 1) {
-                    playNext()
-                } else {
-                    btnPlayPause.text = "پخش"
-                    seekBar.progress = 0
-                }
-            }
-            setOnErrorListener { mp, _, _ ->
-                isPrepared = false
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
                 try {
-                    mp.reset()
+                    mediaPlayer?.setVolume(1.0f, 1.0f)
+                    if (resumeOnFocusGain && isPrepared) {
+                        mediaPlayer?.start()
+                        resumeOnFocusGain = false
+                        notifyPlaybackState()
+                        updateNotification()
+                    }
                 } catch (_: Exception) {
                 }
-                btnPlayPause.text = "پخش"
-                Toast.makeText(this@MainActivity, "خطا در پخش فایل صوتی", Toast.LENGTH_SHORT).show()
-                true
             }
-        }
-    }
 
-    private fun setupListeners() {
-        val btnNext = findViewById<Button>(R.id.btnNext)
-        val btnPrev = findViewById<Button>(R.id.btnPrev)
-
-        btnPlayPause.setOnClickListener {
-            val mp = mediaPlayer ?: return@setOnClickListener
-            try {
-                if (isPrepared && mp.isPlaying) {
-                    mp.pause()
-                    btnPlayPause.text = "پخش"
-                } else if (isPrepared && currentSongIndex != -1) {
-                    mp.start()
-                    btnPlayPause.text = "توقف"
-                } else if (songList.isNotEmpty()) {
-                    val indexToPlay = if (currentSongIndex in songList.indices) currentSongIndex else 0
-                    playSong(indexToPlay)
-                }
-            } catch (_: IllegalStateException) {
-                Toast.makeText(this, "پخش‌کننده آماده نیست", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        btnNext.setOnClickListener { playNext() }
-        btnPrev.setOnClickListener { playPrevious() }
-
-        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser && isPrepared) {
-                    try {
-                        mediaPlayer?.seekTo(progress)
-                    } catch (_: IllegalStateException) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // تماس تلفنی یا دستیار صوتی: توقف موقت و ادامه پس از پایان
+                try {
+                    val mp = mediaPlayer
+                    if (mp != null && isPrepared && mp.isPlaying) {
+                        mp.pause()
+                        resumeOnFocusGain = true
+                        notifyPlaybackState()
+                        updateNotification()
                     }
+                } catch (_: Exception) {
                 }
             }
 
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                isSeeking = true
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                // اعلام مسیر توسط مسیریاب (نشان/بلد/ویز): کاهش موقت صدای موزیک
+                try {
+                    if (isPrepared) {
+                        mediaPlayer?.setVolume(0.22f, 0.22f)
+                    }
+                } catch (_: Exception) {
+                }
             }
 
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                isSeeking = false
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                resumeOnFocusGain = false
+                pausePlayback(userInitiated = true)
             }
-        })
-    }
-
-    private fun updateEmptyState() {
-        if (songList.isEmpty()) {
-            recyclerView.visibility = View.GONE
-            tvEmpty.visibility = View.VISIBLE
-        } else {
-            recyclerView.visibility = View.VISIBLE
-            tvEmpty.visibility = View.GONE
         }
     }
 
-    private fun loadSongs() {
-        if (!hasAudioPermission()) return
+    override fun onCreate() {
+        super.onCreate()
+        audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        createNotificationChannel()
+        initMediaPlayer()
+
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        autoVolumeEnabled = prefs.getBoolean(KEY_AUTO_VOLUME, true)
+
+        reloadAllSongs()
+        startLocationUpdates()
+        handler.post(progressRunnable)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureForeground()
+        when (intent?.action) {
+            ACTION_PLAY_PAUSE -> togglePlayPause()
+            ACTION_NEXT -> playNext()
+            ACTION_PREV -> playPrevious()
+            ACTION_STOP_SERVICE -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    fun setListener(newListener: ServiceListener?) {
+        listener = newListener
+        newListener?.onSongsUpdated(songList.toList())
+        notifyPlaybackState()
+        newListener?.onSpeedChanged(currentSpeed, currentVolumePercent)
+        try {
+            val mp = mediaPlayer
+            if (mp != null && isPrepared) {
+                newListener?.onProgressChanged(mp.currentPosition, mp.duration)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun setAutoVolume(enabled: Boolean) {
+        autoVolumeEnabled = enabled
+        lastVolumeTier = -1
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_VOLUME, enabled)
+            .apply()
+        if (enabled) {
+            adjustVolumeBasedOnSpeed(force = true)
+        }
+    }
+
+    fun onPermissionsGranted() {
+        ensureForeground()
+        reloadAllSongs()
+        startLocationUpdates()
+    }
+
+    fun addFolderTreeUri(treeUri: Uri) {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val saved = prefs.getStringSet(KEY_FOLDER_URIS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        saved.add(treeUri.toString())
+        prefs.edit().putStringSet(KEY_FOLDER_URIS, saved).apply()
+        reloadAllSongs()
+    }
+
+    fun reloadAllSongs() {
+        val collected = mutableListOf<Song>()
+        val seenUris = HashSet<String>()
+
+        if (hasAudioPermission()) {
+            loadMediaStoreSongs(collected, seenUris)
+        }
+        loadFolderTreeSongs(collected, seenUris)
 
         songList.clear()
+        songList.addAll(collected.sortedBy { it.title.lowercase() })
+        listener?.onSongsUpdated(songList.toList())
+    }
+
+    private fun loadMediaStoreSongs(target: MutableList<Song>, seenUris: MutableSet<String>) {
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
@@ -217,64 +251,295 @@ class MainActivity : AppCompatActivity() {
                 val idCol = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
                 val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
                 val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
-
                 if (idCol < 0 || titleCol < 0 || artistCol < 0) return
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
                     val title = cursor.getString(titleCol) ?: "ناشناس"
                     val artist = cursor.getString(artistCol) ?: "ناشناس"
-                    val contentUri = ContentUris.withAppendedId(
-                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                        id
-                    )
-                    songList.add(Song(id, title, artist, contentUri))
+                    val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                    if (seenUris.add(uri.toString())) {
+                        target.add(Song(id, title, artist, uri))
+                    }
                 }
             }
-        } catch (e: Exception) {
-            Toast.makeText(this, "خطا در خواندن فایل‌های صوتی", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            listener?.onStatusMessage("خطا در خواندن حافظه داخلی")
         }
     }
 
-    private fun playSong(index: Int) {
+    private fun loadFolderTreeSongs(target: MutableList<Song>, seenUris: MutableSet<String>) {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val saved = prefs.getStringSet(KEY_FOLDER_URIS, emptySet()) ?: return
+        var idCounter = -1L
+
+        for (uriString in saved) {
+            try {
+                val treeUri = Uri.parse(uriString)
+                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                scanDocumentFolder(treeUri, rootDocId, target, seenUris, depth = 0) {
+                    idCounter--
+                }
+            } catch (_: Exception) {
+                // مثلاً اگر فلش مموری USB جدا شده باشد، بدون کرش رد می‌شود
+            }
+        }
+    }
+
+    private fun scanDocumentFolder(
+        treeUri: Uri,
+        parentDocId: String,
+        target: MutableList<Song>,
+        seenUris: MutableSet<String>,
+        depth: Int,
+        nextId: () -> Long
+    ) {
+        if (depth > 4) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+
+        contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            if (idCol < 0 || nameCol < 0 || mimeCol < 0) return
+
+            while (cursor.moveToNext()) {
+                val docId = cursor.getString(idCol) ?: continue
+                val name = cursor.getString(nameCol) ?: "فایل صوتی"
+                val mime = cursor.getString(mimeCol) ?: ""
+
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    scanDocumentFolder(treeUri, docId, target, seenUris, depth + 1, nextId)
+                } else if (isAudioFile(name, mime)) {
+                    val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    if (seenUris.add(fileUri.toString())) {
+                        val cleanTitle = name.substringBeforeLast('.')
+                        target.add(Song(nextId(), cleanTitle, "USB / پوشه", fileUri))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isAudioFile(name: String, mime: String): Boolean {
+        if (mime.startsWith("audio/")) return true
+        val lower = name.lowercase()
+        return lower.endsWith(".mp3") || lower.endsWith(".wav") ||
+            lower.endsWith(".flac") || lower.endsWith(".m4a") ||
+            lower.endsWith(".aac") || lower.endsWith(".ogg") ||
+            lower.endsWith(".opus") || lower.endsWith(".wma")
+    }
+
+    private fun initMediaPlayer() {
+        mediaPlayer = MediaPlayer().apply {
+            setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .build()
+            )
+            setOnPreparedListener { mp ->
+                isPrepared = true
+                if (requestAudioFocus()) {
+                    mp.setVolume(1.0f, 1.0f)
+                    mp.start()
+                }
+                notifyPlaybackState()
+                updateNotification()
+            }
+            setOnCompletionListener {
+                isPrepared = false
+                if (currentSongIndex < songList.size - 1) {
+                    playNext()
+                } else {
+                    notifyPlaybackState()
+                    listener?.onProgressChanged(0, 0)
+                    updateNotification()
+                }
+            }
+            setOnErrorListener { mp, _, _ ->
+                isPrepared = false
+                try {
+                    mp.reset()
+                } catch (_: Exception) {
+                }
+                listener?.onStatusMessage("خطا در پخش فایل صوتی")
+                notifyPlaybackState()
+                updateNotification()
+                true
+            }
+        }
+    }
+
+    fun playSong(index: Int) {
         if (index !in songList.indices) return
+        ensureForeground()
         currentSongIndex = index
         val song = songList[index]
 
         try {
             isPrepared = false
-            seekBar.progress = 0
-            btnPlayPause.text = "پخش"
-            tvNowPlaying.text = "در حال پخش: ${song.title}"
-
+            resumeOnFocusGain = false
             if (mediaPlayer == null) {
                 initMediaPlayer()
             }
-
             mediaPlayer?.apply {
                 reset()
                 setDataSource(applicationContext, song.uri)
                 prepareAsync()
             }
-        } catch (e: Exception) {
+            notifyPlaybackState()
+            updateNotification()
+        } catch (_: Exception) {
             isPrepared = false
-            Toast.makeText(this, "خطا در پخش فایل", Toast.LENGTH_SHORT).show()
+            listener?.onStatusMessage("این فایل قابل پخش نیست")
         }
     }
 
-    private fun playNext() {
+    fun togglePlayPause() {
+        val mp = mediaPlayer ?: return
+        try {
+            if (isPrepared && mp.isPlaying) {
+                pausePlayback(userInitiated = true)
+            } else if (isPrepared && currentSongIndex != -1) {
+                if (requestAudioFocus()) {
+                    mp.setVolume(1.0f, 1.0f)
+                    mp.start()
+                    resumeOnFocusGain = false
+                    notifyPlaybackState()
+                    updateNotification()
+                }
+            } else if (songList.isNotEmpty()) {
+                val targetIndex = if (currentSongIndex in songList.indices) currentSongIndex else 0
+                playSong(targetIndex)
+            }
+        } catch (_: IllegalStateException) {
+            listener?.onStatusMessage("پخش‌کننده آماده نیست")
+        }
+    }
+
+    private fun pausePlayback(userInitiated: Boolean) {
+        try {
+            val mp = mediaPlayer
+            if (mp != null && isPrepared && mp.isPlaying) {
+                mp.pause()
+            }
+            if (userInitiated) {
+                resumeOnFocusGain = false
+                abandonAudioFocus()
+            }
+            notifyPlaybackState()
+            updateNotification()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun playNext() {
         if (currentSongIndex < songList.size - 1) {
             playSong(currentSongIndex + 1)
         }
     }
 
-    private fun playPrevious() {
+    fun playPrevious() {
         if (currentSongIndex > 0) {
             playSong(currentSongIndex - 1)
         }
     }
 
-    private fun adjustVolumeBasedOnSpeed() {
+    fun seekTo(position: Int) {
+        if (isPrepared) {
+            try {
+                mediaPlayer?.seekTo(position)
+            } catch (_: IllegalStateException) {
+            }
+        }
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        if (hasAudioFocus) return true
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(true)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusListener)
+                .build()
+            audioFocusRequest = req
+            audioManager.requestAudioFocus(req)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                audioFocusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN
+            )
+        }
+        hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        return hasAudioFocus
+    }
+
+    private fun abandonAudioFocus() {
+        hasAudioFocus = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(audioFocusListener)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLocationUpdates() {
+        if (!hasLocationPermission() || locationListener != null) return
+
+        try {
+            locationManager = getSystemService(LOCATION_SERVICE) as? LocationManager
+            val lm = locationManager ?: return
+            if (lm.getProvider(LocationManager.GPS_PROVIDER) == null) return
+
+            locationListener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    if (location.hasSpeed()) {
+                        val rawSpeed = location.speed * 3.6f
+                        if (speedSamples.size >= 3) speedSamples.removeFirst()
+                        speedSamples.addLast(rawSpeed)
+                        currentSpeed = speedSamples.average().toFloat()
+
+                        adjustVolumeBasedOnSpeed(force = false)
+                        listener?.onSpeedChanged(currentSpeed, currentVolumePercent)
+                        updateNotification()
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                override fun onProviderEnabled(provider: String) {}
+                override fun onProviderDisabled(provider: String) {}
+            }
+
+            lm.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                2000L,
+                0f,
+                locationListener!!
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun adjustVolumeBasedOnSpeed(force: Boolean) {
+        if (!autoVolumeEnabled) return
+
         val tier = when {
             currentSpeed < 20f -> 0
             currentSpeed < 40f -> 1
@@ -282,23 +547,103 @@ class MainActivity : AppCompatActivity() {
             currentSpeed < 80f -> 3
             else -> 4
         }
-        // فقط زمانی که بازه سرعت تغییر کرد صدا را تنظیم کن تا تنظیم دستی کاربر هر ۲ ثانیه به هم نریزد
-        if (tier == lastVolumeTier) return
+        if (!force && tier == lastVolumeTier) return
         lastVolumeTier = tier
 
         try {
-            val audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return
             val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val factor = when (tier) {
-                0 -> 0.4f
+                0 -> 0.40f
                 1 -> 0.55f
-                2 -> 0.7f
+                2 -> 0.70f
                 3 -> 0.85f
-                else -> 1.0f
+                else -> 1.00f
             }
+            currentVolumePercent = (factor * 100).toInt()
             val targetVolume = (factor * maxVolume).toInt().coerceIn(0, maxVolume)
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVolume, 0)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun notifyPlaybackState() {
+        val isPlaying = try {
+            isPrepared && (mediaPlayer?.isPlaying == true)
+        } catch (_: Exception) {
+            false
+        }
+        val title = songList.getOrNull(currentSongIndex)?.title ?: "-"
+        listener?.onPlaybackStateChanged(isPlaying, title, currentSongIndex)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun ensureForeground() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            if (hasLocationPermission()) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            startForeground(NOTIFICATION_ID, notification, types)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification() {
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val openPending = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val isPlaying = try {
+            isPrepared && (mediaPlayer?.isPlaying == true)
+        } catch (_: Exception) {
+            false
+        }
+        val songTitle = songList.getOrNull(currentSongIndex)?.title ?: "آماده پخش"
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(songTitle)
+            .setContentText("سرعت: ${currentSpeed.toInt()} km/h | ولوم: $currentVolumePercent%")
+            .setContentIntent(openPending)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(0, "قبلی", serviceActionPending(ACTION_PREV, 1))
+            .addAction(0, if (isPlaying) "توقف" else "پخش", serviceActionPending(ACTION_PLAY_PAUSE, 2))
+            .addAction(0, "بعدی", serviceActionPending(ACTION_NEXT, 3))
+            .addAction(0, "بستن", serviceActionPending(ACTION_STOP_SERVICE, 4))
+            .build()
+    }
+
+    private fun serviceActionPending(action: String, reqCode: Int): PendingIntent {
+        val intent = Intent(this, MusicService::class.java).apply { this.action = action }
+        return PendingIntent.getService(
+            this,
+            reqCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "پخش موسیقی و کنترل سرعت",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(channel)
         }
     }
 
@@ -318,130 +663,20 @@ class MainActivity : AppCompatActivity() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun requestAllPermissions() {
-        val permissions = mutableListOf<String>()
-        if (!hasAudioPermission()) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                permissions.add(Manifest.permission.READ_MEDIA_AUDIO)
-            } else {
-                permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            }
-        }
-        if (!hasLocationPermission()) {
-            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
-            permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION)
-        }
-
-        if (permissions.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, permissions.toTypedArray(), REQUEST_PERMISSIONS_CODE)
-        }
-    }
-
-    private fun startLocationUpdates() {
-        if (!hasLocationPermission() || locationListener != null) return
-
-        try {
-            locationManager = getSystemService(LOCATION_SERVICE) as? LocationManager
-            val lm = locationManager ?: return
-
-            if (lm.getProvider(LocationManager.GPS_PROVIDER) == null) {
-                Toast.makeText(this, "سنسور GPS در این دستگاه موجود نیست", Toast.LENGTH_SHORT).show()
-                return
-            }
-
-            locationListener = object : LocationListener {
-                override fun onLocationChanged(location: Location) {
-                    if (location.hasSpeed()) {
-                        currentSpeed = location.speed * 3.6f
-                        tvSpeed.text = "سرعت: ${currentSpeed.toInt()} km/h"
-                        adjustVolumeBasedOnSpeed()
-                    }
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                override fun onProviderEnabled(provider: String) {}
-                override fun onProviderDisabled(provider: String) {}
-            }
-
-            lm.requestLocationUpdates(
-                LocationManager.GPS_PROVIDER,
-                2000L,
-                0f,
-                locationListener!!
-            )
-        } catch (_: SecurityException) {
-            Toast.makeText(this, "دسترسی به GPS داده نشده است", Toast.LENGTH_SHORT).show()
-        } catch (_: Exception) {
-            Toast.makeText(this, "GPS فعال نیست", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_PERMISSIONS_CODE) {
-            if (hasLocationPermission()) {
-                startLocationUpdates()
-            }
-            if (hasAudioPermission() && songList.isEmpty()) {
-                loadSongs()
-                adapter.notifyDataSetChanged()
-                updateEmptyState()
-            }
-        }
-    }
-
-    // --- سیستم ثبت خطای کرش برای دیباگ بدون کامپیوتر ---
-    private fun setupCrashLogger() {
-        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            try {
-                val trace = Log.getStackTraceString(throwable)
-                getSharedPreferences(PREFS_CRASH, MODE_PRIVATE)
-                    .edit()
-                    .putString(KEY_LAST_CRASH, trace)
-                    .commit()
-            } catch (_: Exception) {
-            }
-            defaultHandler?.uncaughtException(thread, throwable)
-        }
-    }
-
-    private fun showLastCrashIfAny() {
-        val prefs = getSharedPreferences(PREFS_CRASH, MODE_PRIVATE)
-        val lastCrash = prefs.getString(KEY_LAST_CRASH, null) ?: return
-        prefs.edit().remove(KEY_LAST_CRASH).apply()
-
-        AlertDialog.Builder(this)
-            .setTitle("گزارش کرش قبلی")
-            .setMessage(lastCrash)
-            .setPositiveButton("بستن", null)
-            .show()
-    }
-
-    private fun showFatalErrorOnScreen(error: Throwable) {
-        val tv = TextView(this).apply {
-            text = "خطا هنگام اجرای برنامه:\n\n${Log.getStackTraceString(error)}"
-            setTextIsSelectable(true)
-            setPadding(32, 64, 32, 32)
-        }
-        setContentView(ScrollView(this).apply { addView(tv) })
-    }
-
     override fun onDestroy() {
         super.onDestroy()
-        handler.removeCallbacks(updateSeekBarRunnable)
-        locationListener?.let { listener ->
+        handler.removeCallbacks(progressRunnable)
+        try {
+            unregisterReceiver(noisyReceiver)
+        } catch (_: Exception) {
+        }
+        locationListener?.let {
             try {
-                locationManager?.removeUpdates(listener)
+                locationManager?.removeUpdates(it)
             } catch (_: Exception) {
             }
         }
-        locationListener = null
+        abandonAudioFocus()
         isPrepared = false
         try {
             mediaPlayer?.release()
@@ -451,32 +686,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val REQUEST_PERMISSIONS_CODE = 100
-        private const val PREFS_CRASH = "app_crash_prefs"
-        private const val KEY_LAST_CRASH = "last_crash_trace"
+        private const val CHANNEL_ID = "music_speed_channel"
+        private const val NOTIFICATION_ID = 1001
+        private const val PREFS_NAME = "music_speed_prefs"
+        private const val KEY_AUTO_VOLUME = "auto_volume_enabled"
+        private const val KEY_FOLDER_URIS = "saved_folder_uris"
+
+        const val ACTION_PLAY_PAUSE = "com.example.musicplayer.ACTION_PLAY_PAUSE"
+        const val ACTION_NEXT = "com.example.musicplayer.ACTION_NEXT"
+        const val ACTION_PREV = "com.example.musicplayer.ACTION_PREV"
+        const val ACTION_STOP_SERVICE = "com.example.musicplayer.ACTION_STOP_SERVICE"
     }
-}
-
-class SongAdapter(
-    private val songs: List<Song>,
-    private val onClick: (Song, Int) -> Unit
-) : RecyclerView.Adapter<SongAdapter.ViewHolder>() {
-
-    class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-        val title: TextView = view.findViewById(android.R.id.text1)
-    }
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
-        val view = LayoutInflater.from(parent.context)
-            .inflate(android.R.layout.simple_list_item_1, parent, false)
-        return ViewHolder(view)
-    }
-
-    override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-        val song = songs[position]
-        holder.title.text = "${song.title} - ${song.artist}"
-        holder.itemView.setOnClickListener { onClick(song, position) }
-    }
-
-    override fun getItemCount(): Int = songs.size
 }
